@@ -429,8 +429,12 @@ function handleRequest(req, res) {
     }
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    // Read before writeHead so a failed read (unreadable file, or a file
+    // replaced between the existence check and here) becomes a 500 rather
+    // than an uncaught exception that kills the server.
+    const body = fs.readFileSync(filePath);
     res.writeHead(200, securityHeaders({ 'Content-Type': contentType }));
-    res.end(fs.readFileSync(filePath));
+    res.end(body);
   } else {
     res.writeHead(404, securityHeaders());
     res.end('Not found');
@@ -510,9 +514,15 @@ function handleMessage(text) {
   }
   touchActivity();
   console.log(JSON.stringify({ source: 'user-event', ...event }));
-  if (event && event.choice) {
+  // A choice of 0 or '' is falsy but still a valid choice, and a failed
+  // append must not take down the server.
+  if (event && event.choice !== undefined && event.choice !== null) {
     const eventsFile = path.join(STATE_DIR, 'events');
-    fs.appendFileSync(eventsFile, JSON.stringify(event) + '\n');
+    try {
+      fs.appendFileSync(eventsFile, JSON.stringify(event) + '\n');
+    } catch (e) {
+      console.error('Failed to record event:', e.message);
+    }
   }
 }
 
@@ -584,7 +594,17 @@ function startServer() {
     fs.readdirSync(CONTENT_DIR).filter(f => !f.startsWith('.') && f.endsWith('.html'))
   );
 
-  const server = http.createServer(handleRequest);
+  // A failing fs call must answer 500, not kill the process and leave a
+  // stale server-info file that makes clients think the server is still up.
+  const server = http.createServer((req, res) => {
+    try {
+      handleRequest(req, res);
+    } catch (e) {
+      console.error('Request failed:', e.message);
+      if (!res.headersSent) res.writeHead(500, securityHeaders());
+      res.end('Internal error');
+    }
+  });
   server.on('upgrade', handleUpgrade);
 
   const watcher = fs.watch(CONTENT_DIR, (eventType, filename) => {
@@ -601,7 +621,11 @@ function startServer() {
       if (!knownFiles.has(filename)) {
         knownFiles.add(filename);
         const eventsFile = path.join(STATE_DIR, 'events');
-        if (fs.existsSync(eventsFile)) fs.unlinkSync(eventsFile);
+        try {
+          if (fs.existsSync(eventsFile)) fs.unlinkSync(eventsFile);
+        } catch (e) {
+          console.error('Failed to clear events:', e.message);
+        }
         console.log(JSON.stringify({ type: 'screen-added', file: filePath }));
         maybeOpenBrowser();
       } else {
